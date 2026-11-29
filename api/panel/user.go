@@ -1,6 +1,8 @@
 package panel
 
 import (
+	"bytes"
+	stdjson "encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -183,6 +185,23 @@ func (c *Client) ReportNodeOnlineUsers(data *map[int][]string) error {
 		ForceContentType("application/json").
 		Post(path)
 	err = c.checkResponse(r, path, err)
-
-	return err
+	if err != nil {
+		return err
+	}
+	// A successful transport can still be a login page or a panel failure
+	// envelope. Never forget pending offline clears without a real ACK.
+	body := bytes.TrimSpace(r.Body())
+	if bytes.Equal(body, []byte("true")) {
+		return nil // legacy UniProxy acknowledgement
+	}
+	var ack struct {
+		Data  bool               `json:"data"`
+		Code  *int               `json:"code"`
+		Error stdjson.RawMessage `json:"error"`
+	}
+	if stdjson.Unmarshal(body, &ack) != nil || !ack.Data || (ack.Code != nil && *ack.Code != 0) ||
+		(len(ack.Error) != 0 && !bytes.Equal(ack.Error, []byte("null"))) {
+		return fmt.Errorf("panel request %s failed: online device report was not acknowledged", safeEndpoint(path))
+	}
+	return nil
 }

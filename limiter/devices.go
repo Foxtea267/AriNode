@@ -54,6 +54,12 @@ func (l *Limiter) TrackDeviceIP(user, ip string) func() {
 			entry.refs--
 			if entry.refs == 0 {
 				delete(l.activeDevices[user], ip)
+				// Admission remembers an IP until the next report, but a
+				// tracked connection supplies its actual lifetime. Once its
+				// last session closes, do not publish that admission again.
+				if pending, ok := l.UserOnlineIP.Load(user); ok {
+					pending.(*sync.Map).Delete(ip)
+				}
 				if len(l.activeDevices[user]) == 0 {
 					delete(l.activeDevices, user)
 				}
