@@ -25,13 +25,14 @@ type HookServer struct {
 
 func (h *HookServer) TraceStream(stream server.HyStream, stats *server.StreamStats) {
 	h.auth.mutex.RLock()
-	_, active := h.auth.active[stats.AuthID]
+	owner := h.auth.owner(stats.AuthID)
+	_, active := h.auth.active[owner]
 	if active {
 		h.streamMu.Lock()
 		if h.streams == nil {
 			h.streams = make(map[server.HyStream]string)
 		}
-		h.streams[stream] = stats.AuthID
+		h.streams[stream] = owner
 		h.streamMu.Unlock()
 	}
 	h.auth.mutex.RUnlock()
@@ -66,7 +67,7 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) bool {
 		return false
 	}
 	h.auth.mutex.RLock()
-	user, active := h.auth.active[id]
+	user, active := h.auth.active[h.auth.owner(id)]
 	if !active {
 		h.auth.mutex.RUnlock()
 		return false // the SDK drops the payload and disconnects the transport
@@ -77,11 +78,6 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) bool {
 		return false
 	}
 	key := format.UserTag(h.Tag, user.credential)
-	v, ok := l.UserLimitInfo.Load(key)
-	if !ok || v.(*limiter.UserLimitInfo).OverLimit.Swap(false) {
-		h.auth.mutex.RUnlock()
-		return false
-	}
 	// The SDK calls this before forwarding both TCP and UDP payloads.
 	// All transports/directions use the same limiter bucket. Never hold
 	// the authentication lock while waiting for tokens.
@@ -106,14 +102,20 @@ func (h *HookServer) LogTraffic(id string, tx, rx uint64) bool {
 	}
 	h.auth.mutex.RLock()
 	defer h.auth.mutex.RUnlock()
-	if _, active := h.auth.active[id]; !active {
+	if _, active := h.auth.active[h.auth.owner(id)]; !active {
 		return false
 	}
 	counts, _ := h.Counter.LoadOrStore(h.Tag, counter.NewTrafficCounter())
-	storage := counts.(*counter.TrafficCounter).GetCounter(id)
+	storage := counts.(*counter.TrafficCounter).GetCounter(user.id)
 	storage.AddUp(int64(tx))
 	storage.AddDown(int64(rx))
 	return true
 }
 
-func (h *HookServer) LogOnlineState(string, bool) {}
+func (h *HookServer) LogOnlineState(id string, online bool) {
+	if !online {
+		h.auth.mutex.Lock()
+		h.auth.release(id)
+		h.auth.mutex.Unlock()
+	}
+}

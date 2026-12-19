@@ -5,8 +5,6 @@ import (
 	"net"
 	"strings"
 
-	"github.com/Foxtea267/AriNode/common/format"
-	"github.com/Foxtea267/AriNode/limiter"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -48,76 +46,36 @@ var logFormatMap = map[string]zapcore.EncoderConfig{
 }
 
 func (l *serverLogger) Connect(addr net.Addr, uuid string, tx uint64) {
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Error("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
-		return
-	}
-	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, l.auth.credential(uuid)), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, l.auth.credential(uuid))); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(true)
-		}
-	} else {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, l.auth.credential(uuid))); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(false)
-		}
-	}
-	l.logger.Info("client connected", zap.String("addr", addr.String()), zap.Uint64("tx", tx))
+	l.auth.observe(uuid, addr)
 }
 
 func (l *serverLogger) Disconnect(addr net.Addr, uuid string, err error) {
-	l.logger.Info("client disconnected", zap.String("addr", addr.String()), zap.Error(err))
+	l.auth.mutex.Lock()
+	l.auth.release(uuid)
+	l.auth.mutex.Unlock()
 }
 
 func (l *serverLogger) TCPRequest(addr net.Addr, uuid, reqAddr string) {
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Error("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
-		return
-	}
-	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, l.auth.credential(uuid)), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, l.auth.credential(uuid))); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(true)
-		}
-	} else {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, l.auth.credential(uuid))); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(false)
-		}
-	}
-	l.logger.Debug("TCP request", zap.String("addr", addr.String()), zap.String("reqAddr", reqAddr))
+	l.auth.observe(uuid, addr)
 }
 
 func (l *serverLogger) TCPError(addr net.Addr, uuid, reqAddr string, err error) {
 	if err == nil {
-		l.logger.Debug("TCP closed", zap.String("addr", addr.String()), zap.String("reqAddr", reqAddr))
+		l.logger.Debug("TCP closed", zap.String("reqAddr", reqAddr))
 	} else {
-		l.logger.Debug("TCP error", zap.String("addr", addr.String()), zap.String("reqAddr", reqAddr), zap.Error(err))
+		l.logger.Debug("TCP error", zap.String("reqAddr", reqAddr), zap.Error(err))
 	}
 }
 
 func (l *serverLogger) UDPRequest(addr net.Addr, uuid string, sessionId uint32, reqAddr string) {
-	limiterinfo, err := limiter.GetLimiter(l.Tag)
-	if err != nil {
-		l.logger.Error("Get limiter error", zap.String("tag", l.Tag), zap.Error(err))
-		return
-	}
-	if _, r := limiterinfo.CheckLimit(format.UserTag(l.Tag, l.auth.credential(uuid)), extractIPFromAddr(addr), addr.Network() == "tcp", true); r {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, l.auth.credential(uuid))); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(true)
-		}
-	} else {
-		if userLimit, ok := limiterinfo.UserLimitInfo.Load(format.UserTag(l.Tag, l.auth.credential(uuid))); ok {
-			userLimit.(*limiter.UserLimitInfo).OverLimit.Store(false)
-		}
-	}
-	l.logger.Debug("UDP request", zap.String("addr", addr.String()), zap.Uint32("sessionId", sessionId), zap.String("reqAddr", reqAddr))
+	l.auth.observe(uuid, addr)
 }
 
 func (l *serverLogger) UDPError(addr net.Addr, uuid string, sessionId uint32, err error) {
 	if err == nil {
-		l.logger.Debug("UDP closed", zap.String("addr", addr.String()), zap.Uint32("sessionId", sessionId))
+		l.logger.Debug("UDP closed", zap.Uint32("sessionId", sessionId))
 	} else {
-		l.logger.Debug("UDP error", zap.String("addr", addr.String()), zap.Uint32("sessionId", sessionId), zap.Error(err))
+		l.logger.Debug("UDP error", zap.Uint32("sessionId", sessionId), zap.Error(err))
 	}
 }
 

@@ -15,6 +15,8 @@ import (
 )
 
 type Controller struct {
+	clusterEpoch              map[int]string
+	clusterSent               time.Time
 	pendingClusterReport      *panel.ClusterReport
 	userReportMu              sync.Mutex
 	pendingUserTraffic        map[int]panel.UserTraffic
@@ -24,6 +26,7 @@ type Controller struct {
 	userTrafficLegacyUntil    time.Time
 	clusterAlive              map[int]map[string]time.Time
 	reportedOnline            map[int]bool
+	reportedEpoch             map[int]string
 	server                    vCore.Core
 	apiClient                 *panel.Client
 	machinePrimary            atomic.Bool
@@ -91,7 +94,7 @@ func (c *Controller) Start() error {
 		return fmt.Errorf("update rule error: %s", err)
 	}
 	c.limiter = l
-	l.SetAliveList(c.aliveMap, c.apiClient.AliveIPs)
+	l.SetAliveSnapshot(c.aliveMap, c.apiClient.AliveIPs, c.apiClient.AliveAt)
 	options, material, source, err := c.prepareNodeOptions(node)
 	if err != nil {
 		return fmt.Errorf("prepare TLS certificate: %w", err)

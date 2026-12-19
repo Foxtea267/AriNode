@@ -1,28 +1,37 @@
 package limiter
 
 import (
-	log "github.com/sirupsen/logrus"
-	"net/netip"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/Foxtea267/AriNode/common/sourceip"
+	log "github.com/sirupsen/logrus"
 )
 
 func canonicalDeviceIP(ip string) string {
-	if addr, err := netip.ParseAddr(ip); err == nil {
-		return addr.Unmap().WithZone("").String()
-	}
-	return ip
+	return sourceip.Normalize(ip)
 }
 
 // Atomic local admission joins the panel's global IP set with this instance's
 // recent and newly admitted IPs. A replica is not itself a user device.
 func (l *Limiter) admitDeviceIP(user string, uid int, ip string, limit int) bool {
-	l.aliveMu.Lock()
-	defer l.aliveMu.Unlock()
+	if ip == "" {
+		return false
+	}
 	v, _ := l.UserOnlineIP.LoadOrStore(user, new(sync.Map))
 	local := v.(*sync.Map)
 	_, localKnown := local.Load(ip)
-	known := localKnown || l.aliveIPs[uid][ip] || l.activeDevices[user][ip] != nil
+	known := localKnown || l.activeDevices[user][ip] != nil || l.recent[uid][ip]
+	// Never use an expired identity as proof of a known peer. Keep active
+	// sessions working, but freeze new limited peers until a successful pull.
+	if !known && limit > 0 && !l.snapshotAt.IsZero() && time.Since(l.snapshotAt) >= 5*time.Minute {
+		return false
+	}
+	known = known || l.aliveIPs[uid][ip]
+	if !known && limit > 0 && l.strictCounts && (l.snapshotAt.IsZero() || len(l.aliveIPs[uid]) < l.AliveList[uid]) {
+		return false
+	}
 	if known || limit <= 0 {
 		local.Store(ip, uid)
 		return true
@@ -34,16 +43,9 @@ func (l *Limiter) admitDeviceIP(user string, uid int, ip string, limit int) bool
 	for address := range l.activeDevices[user] {
 		all[address] = true
 	}
-	l.OldUserOnline.Range(func(key, value any) bool {
-		if value.(int) == uid {
-			address := key.(deviceIdentity).IP
-			all[address] = true
-			if address == ip {
-				known = true
-			}
-		}
-		return true
-	})
+	for address := range l.recent[uid] {
+		all[address] = true
+	}
 	local.Range(func(key, _ any) bool { all[key.(string)] = true; return true })
 	count := len(all)
 	if l.AliveList[uid] > count {
@@ -59,7 +61,11 @@ func (l *Limiter) admitDeviceIP(user string, uid int, ip string, limit int) bool
 }
 
 func (l *Limiter) SetAliveList(counts map[int]int, ips map[int][]string) {
+	l.SetAliveSnapshot(counts, ips, time.Now())
+}
+func (l *Limiter) SetAliveSnapshot(counts map[int]int, ips map[int][]string, received time.Time) {
 	l.aliveMu.Lock()
+	l.snapshotAt = received
 	defer l.aliveMu.Unlock()
 	l.AliveList = make(map[int]int, len(counts))
 	for uid, count := range counts {
@@ -69,10 +75,12 @@ func (l *Limiter) SetAliveList(counts map[int]int, ips map[int][]string) {
 	for uid, addresses := range ips {
 		l.aliveIPs[uid] = make(map[string]bool, len(addresses))
 		for _, ip := range addresses {
-			l.aliveIPs[uid][canonicalDeviceIP(ip)] = true
+			if key := canonicalDeviceIP(ip); key != "" {
+				l.aliveIPs[uid][key] = true
+			}
 		}
-		// ips is the complete global set returned by the AriNode plugin.
-		l.AliveList[uid] = len(l.aliveIPs[uid])
+		// A partial identity list must not lower an authoritative count.
+		l.AliveList[uid] = max(l.AliveList[uid], len(l.aliveIPs[uid]))
 	}
 }
 func (l *Limiter) AllowedUserIDs() map[int]bool {

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -29,6 +30,9 @@ import (
 // Panel is the interface for different panel's api.
 
 type Client struct {
+	DeviceVersion    atomic.Bool
+	AliveAt          time.Time
+	AliveStatus      string
 	Cluster          *conf.ClusterConfig
 	AliveIPs         map[int][]string
 	client           *resty.Client

@@ -1,6 +1,7 @@
 package conf
 
 type LimitConfig struct {
+	RequireDeviceIdentities bool                     `json:"RequireDeviceIdentities"`
 	EnableRealtime          bool                     `json:"EnableRealtime"`
 	SpeedLimit              int                      `json:"SpeedLimit"`
 	IPLimit                 int                      `json:"DeviceLimit"`

@@ -87,7 +87,7 @@ func TestMieruAuthenticatedForwarding(t *testing.T) {
 				tag := "mieru-test-" + transport
 				const uuid = "11111111-1111-4111-8111-111111111111"
 				const healthyUUID = "22222222-2222-4222-8222-222222222222"
-				users := []panel.UserInfo{{Id: 1, Uuid: uuid, SpeedLimit: speedLimit}, {Id: 2, Uuid: healthyUUID}}
+				users := []panel.UserInfo{{Id: 1, Uuid: uuid, DeviceLimit: 1, SpeedLimit: speedLimit}, {Id: 2, Uuid: healthyUUID}}
 				limiter.Init()
 				nodeLimiter := limiter.AddLimiter(tag, &conf.LimitConfig{}, users, map[int]int{})
 				defer limiter.DeleteLimiter(tag)

@@ -1,9 +1,10 @@
 package node
 
 import (
+	"time"
+
 	"github.com/Foxtea267/AriNode/common/sysstatus"
 	log "github.com/sirupsen/logrus"
-	"time"
 )
 
 func (c *Controller) reportClusterTask() error {
@@ -26,38 +27,23 @@ func (c *Controller) reportClusterTask() error {
 			log.WithError(err).Warn("Read cluster devices failed")
 			return nil
 		}
-		if c.clusterAlive == nil {
-			c.clusterAlive = make(map[int]map[string]time.Time)
-		}
-		now := time.Now()
-		for _, d := range *online {
+		// A member snapshot replaces its previous sources. Do not keep
+		// publishing closed peers for an extra 3 push intervals. The
+		// plugin's member timeout covers machines that stop reporting.
+		c.clusterSent = time.Now()
+		c.clusterEpoch = make(map[int]string)
+		c.clusterAlive = make(map[int]map[string]time.Time)
+		for _, d := range c.reportableSources(*online, traffic) {
+			c.clusterEpoch[d.UID] = d.Epoch
 			if c.clusterAlive[d.UID] == nil {
 				c.clusterAlive[d.UID] = make(map[string]time.Time)
 			}
-			c.clusterAlive[d.UID][d.IP] = now
-		}
-		// UID-level traffic cannot identify which source IP is still connected.
-		// Only newly observed or genuinely open connections above refresh an IP.
-		allowed := c.limiter.AllowedUserIDs()
-		retention := 3 * c.info.PushInterval
-		if retention < 180*time.Second {
-			retention = 180 * time.Second
+			c.clusterAlive[d.UID][d.IP] = c.clusterSent
 		}
 		alive := make(map[int][]string)
-		for uid, ips := range c.clusterAlive {
-			if !allowed[uid] {
-				delete(c.clusterAlive, uid)
-				continue
-			}
-			for ip, seen := range ips {
-				if now.Sub(seen) > retention {
-					delete(ips, ip)
-				} else {
-					alive[uid] = append(alive[uid], ip)
-				}
-			}
-			if len(ips) == 0 {
-				delete(c.clusterAlive, uid)
+		for uid, peers := range c.clusterAlive {
+			for peer := range peers {
+				alive[uid] = append(alive[uid], peer)
 			}
 		}
 		var status *sysstatus.Status
@@ -72,6 +58,12 @@ func (c *Controller) reportClusterTask() error {
 		}
 		report.Alive, report.Status = alive, status
 		c.pendingClusterReport = report
+	}
+	current := c.limiter.CurrentEpochs()
+	for uid := range c.pendingClusterReport.Alive {
+		if current[uid] == "" || current[uid] != c.clusterEpoch[uid] || time.Since(c.clusterSent) >= 5*time.Minute {
+			delete(c.pendingClusterReport.Alive, uid)
+		}
 	}
 	if err := c.apiClient.ReportCluster(c.pendingClusterReport); err != nil {
 		log.WithError(err).WithField("tag", c.tag).Warn("Cluster report failed; retained for retry")

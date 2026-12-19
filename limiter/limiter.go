@@ -1,11 +1,15 @@
 package limiter
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"maps"
 	"net/netip"
 	"regexp"
+	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/Foxtea267/AriNode/api/panel"
@@ -33,21 +37,30 @@ type Limiter struct {
 	IPRules       []netip.Prefix
 	ProtocolRules []string
 	SpeedLimit    int
-	UserOnlineIP  *sync.Map      // Key: TagUUID, value: {Key: Ip, value: Uid}
-	OldUserOnline *sync.Map      // Key: deviceIdentity (UID + IP), value: Uid
+	UserOnlineIP  *sync.Map               // Key: TagUUID, value: {Key: Ip, value: Uid}
+	recent        map[int]map[string]bool // previous report, indexed per UID
+	snapshotAt    time.Time
+	strictCounts  bool
 	UUIDtoUID     map[string]int // Key: UUID, value: Uid
 	UserLimitInfo *sync.Map      // Key: TagUUID value: UserLimitInfo
 	SpeedLimiter  *sync.Map      // key: TagUUID, value: *ratelimit.Bucket
 	AliveList     map[int]int    // Key: Uid, value: alive_ip
 }
 
+// Opaque credential generation, never an IP substitute or device ID.
+func sourceEpoch(u panel.UserInfo) string {
+	mac := hmac.New(sha256.New, []byte(u.Uuid))
+	mac.Write([]byte("arinode-source-v1/" + strconv.Itoa(u.Id)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
 type UserLimitInfo struct {
+	epoch             string
 	UID               int
 	SpeedLimit        int
 	DeviceLimit       int
 	DynamicSpeedLimit int
 	ExpireTime        int64
-	OverLimit         atomic.Bool
 }
 
 func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveList map[int]int) *Limiter {
@@ -56,14 +69,15 @@ func AddLimiter(tag string, l *conf.LimitConfig, users []panel.UserInfo, aliveLi
 		UserOnlineIP:  new(sync.Map),
 		UserLimitInfo: new(sync.Map),
 		SpeedLimiter:  new(sync.Map),
-		AliveList:     aliveList,
-		OldUserOnline: new(sync.Map),
+		AliveList:     maps.Clone(aliveList),
+		recent:        make(map[int]map[string]bool),
+		strictCounts:  l.RequireDeviceIdentities,
 		activeDevices: make(map[string]map[string]*deviceSession),
 	}
 	uuidmap := make(map[string]int)
 	for i := range users {
 		uuidmap[users[i].Uuid] = users[i].Id
-		userLimit := &UserLimitInfo{}
+		userLimit := &UserLimitInfo{epoch: sourceEpoch(users[i])}
 		userLimit.UID = users[i].Id
 		if users[i].SpeedLimit != 0 {
 			userLimit.SpeedLimit = users[i].SpeedLimit
@@ -99,20 +113,22 @@ func DeleteLimiter(tag string) {
 func (l *Limiter) UpdateUser(tag string, added []panel.UserInfo, deleted []panel.UserInfo) {
 	l.userMu.Lock()
 	defer l.userMu.Unlock()
+	l.aliveMu.Lock()
+	defer l.aliveMu.Unlock()
 	for i := range deleted {
 		l.UserLimitInfo.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.UserOnlineIP.Delete(format.UserTag(tag, deleted[i].Uuid))
 		l.SpeedLimiter.Delete(format.UserTag(tag, deleted[i].Uuid))
 		delete(l.UUIDtoUID, deleted[i].Uuid)
-		l.aliveMu.Lock()
+		delete(l.recent, deleted[i].Id)
 		delete(l.activeDevices, format.UserTag(tag, deleted[i].Uuid))
 		delete(l.AliveList, deleted[i].Id)
 		delete(l.aliveIPs, deleted[i].Id)
-		l.aliveMu.Unlock()
 	}
 	for i := range added {
 		userLimit := &UserLimitInfo{
-			UID: added[i].Id,
+			UID:   added[i].Id,
+			epoch: sourceEpoch(added[i]),
 		}
 		if added[i].SpeedLimit != 0 {
 			userLimit.SpeedLimit = added[i].SpeedLimit
@@ -145,8 +161,31 @@ func (l *Limiter) UpdateDynamicSpeedLimit(tag, uuid string, limit int, expire ti
 func (l *Limiter) CheckLimit(taguuid string, ip string, isTcp bool, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
 	l.userMu.Lock()
 	defer l.userMu.Unlock()
-	// check if ipv4 mapped ipv6
+	if noSSUDP {
+		l.aliveMu.Lock()
+		defer l.aliveMu.Unlock()
+		ip = canonicalDeviceIP(ip)
+	}
+	return l.checkLocked(taguuid, ip, noSSUDP)
+}
+
+// AcquireSource admits and pins a routed source in one critical section. A
+// report, concurrent close or credential replacement cannot split the two.
+// A nil release means denial. The shared speed bucket can legitimately be nil.
+func (l *Limiter) AcquireSource(user, ip string) (*ratelimit.Bucket, func()) {
 	ip = canonicalDeviceIP(ip)
+	l.userMu.Lock()
+	defer l.userMu.Unlock()
+	l.aliveMu.Lock()
+	defer l.aliveMu.Unlock()
+	b, denied := l.checkLocked(user, ip, true)
+	if denied {
+		return nil, nil
+	}
+	return b, l.trackLocked(user, ip)
+}
+
+func (l *Limiter) checkLocked(taguuid, ip string, noSSUDP bool) (Bucket *ratelimit.Bucket, Reject bool) {
 
 	// check and gen speed limit Bucket
 	nodeLimit := l.SpeedLimit
@@ -189,7 +228,7 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 	l.aliveMu.Lock()
 	defer l.aliveMu.Unlock()
 	var onlineUser []panel.OnlineUser
-	l.OldUserOnline = new(sync.Map)
+	l.recent = make(map[int]map[string]bool)
 	seen := make(map[deviceIdentity]bool)
 	collect := func(user, ip string, uid int) {
 		info, ok := l.UserLimitInfo.Load(user)
@@ -199,8 +238,16 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 		key := deviceIdentity{UID: uid, IP: ip}
 		if !seen[key] {
 			seen[key] = true
-			l.OldUserOnline.Store(key, uid)
-			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip})
+			if l.recent[uid] == nil {
+				l.recent[uid] = map[string]bool{}
+			}
+			l.recent[uid][ip] = true
+			session := l.activeDevices[user][ip]
+			established := session != nil && session.seen
+			if session != nil {
+				session.seen = true
+			}
+			onlineUser = append(onlineUser, panel.OnlineUser{UID: uid, IP: ip, Established: established, Epoch: info.(*UserLimitInfo).epoch})
 		}
 	}
 	l.UserOnlineIP.Range(func(key, value interface{}) bool {
@@ -224,6 +271,16 @@ func (l *Limiter) GetOnlineDevice() (*[]panel.OnlineUser, error) {
 	}
 
 	return &onlineUser, nil
+}
+
+// Filter revoked generations out of a pending cluster presence payload.
+// Never modify its traffic, receipt ID or other users.
+func (l *Limiter) CurrentEpochs() map[int]string {
+	l.aliveMu.RLock()
+	defer l.aliveMu.RUnlock()
+	epochs := make(map[int]string)
+	l.UserLimitInfo.Range(func(_, v any) bool { u := v.(*UserLimitInfo); epochs[u.UID] = u.epoch; return true })
+	return epochs
 }
 
 type UserIpList struct {

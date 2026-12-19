@@ -1,0 +1,762 @@
+diff --git a/app/Http/Controllers/V1/Server/UniProxyController.php b/app/Http/Controllers/V1/Server/UniProxyController.php
+--- a/app/Http/Controllers/V1/Server/UniProxyController.php
++++ b/app/Http/Controllers/V1/Server/UniProxyController.php
+@@ -75,9 +75,26 @@
+         $deviceLimitUsers = ServerService::getAvailableUsers($node)
+             ->where('device_limit', '>', 0);
+ 
++        if ($request->header('X-AriNode-Sources') === '1') {
++            $ips = $this->deviceStateService->getUsersDevices($deviceLimitUsers->pluck('id')->all());
++            return response()->json(['source_version' => 1, 'alive' => (object) array_map('count', $ips),
++                'ips' => (object) $ips])->header('Cache-Control', 'no-store, private');
++        }
+         $alive = $this->deviceStateService->getAliveList(collect($deviceLimitUsers));
+ 
+         return response()->json(['alive' => (object) $alive]);
++    }
++
++    public function aliveV1(Request $request): JsonResponse
++    {
++        $node = $this->getNodeInfo($request);
++        try {
++            $this->deviceStateService->acceptSnapshot((int) $node->id, $request->json()->all(),
++                collect(ServerService::getAvailableUsers($node)), time());
++        } catch (\InvalidArgumentException $e) {
++            return response()->json(['error' => 'Invalid source snapshot'], 422);
++        }
++        return response()->json(['data' => true]);
+     }
+ 
+     public function alive(Request $request): JsonResponse
+diff --git a/app/Http/Controllers/V2/Admin/StatController.php b/app/Http/Controllers/V2/Admin/StatController.php
+--- a/app/Http/Controllers/V2/Admin/StatController.php
++++ b/app/Http/Controllers/V2/Admin/StatController.php
+@@ -28,8 +28,7 @@
+             return !!$server->is_online;
+         })->count();
+         // 获取在线设备数和在线用户数
+-        $onlineDevices = User::where('t', '>=', time() - 600)
+-            ->sum('online_count');
++        $onlineDevices = app(\App\Services\DeviceStateService::class)->recentDeviceCount();
+         $onlineUsers = User::where('t', '>=', time() - 600)
+             ->count();
+ 
+@@ -271,8 +270,7 @@
+         })->count();
+ 
+         // 获取在线设备数和在线用户数
+-        $onlineDevices = User::where('t', '>=', time() - 600)
+-            ->sum('online_count');
++        $onlineDevices = app(\App\Services\DeviceStateService::class)->recentDeviceCount();
+         $onlineUsers = User::where('t', '>=', time() - 600)
+             ->count();
+ 
+diff --git a/app/Http/Controllers/V2/Admin/UserController.php b/app/Http/Controllers/V2/Admin/UserController.php
+--- a/app/Http/Controllers/V2/Admin/UserController.php
++++ b/app/Http/Controllers/V2/Admin/UserController.php
+@@ -3,6 +3,7 @@
+ namespace App\Http\Controllers\V2\Admin;
+ 
+ use App\Http\Controllers\Controller;
++use App\Services\DeviceStateService;
+ use App\Http\Requests\Admin\UserGenerate;
+ use App\Http\Requests\Admin\UserSendMail;
+ use App\Http\Requests\Admin\UserUpdate;
+@@ -195,7 +196,9 @@
+         $users = $userModel->orderBy('id', 'desc')
+             ->paginate($pageSize, ['*'], 'page', $current);
+ 
+-        $users->getCollection()->transform(function ($user): array {
++        $live = app(DeviceStateService::class)->getAliveList($users->getCollection());
++        $users->getCollection()->transform(function ($user) use ($live): array {
++            $user->online_count = $live[$user->id] ?? 0;
+             return self::transformUserData($user);
+         });
+ 
+@@ -221,6 +224,7 @@
+             'id.required' => '用户ID不能为空'
+         ]);
+         $user = User::find($request->input('id'))->load('invite_user');
++        $user->online_count = app(DeviceStateService::class)->getDeviceCount((int) $user->id);
+         $user = HookManager::filter('admin.user.detail', $user, $request);
+         return $this->success($user);
+     }
+diff --git a/app/Http/Routes/V1/ServerRoute.php b/app/Http/Routes/V1/ServerRoute.php
+--- a/app/Http/Routes/V1/ServerRoute.php
++++ b/app/Http/Routes/V1/ServerRoute.php
+@@ -21,6 +21,7 @@
+                 $route->get('config', [UniProxyController::class, 'config']);
+                 $route->get('user', [UniProxyController::class, 'user']);
+                 $route->post('push', [UniProxyController::class, 'push']);
++                $route->post('alive-v1', [UniProxyController::class, 'aliveV1']);
+                 $route->post('alive', [UniProxyController::class, 'alive']);
+                 $route->get('alivelist', [UniProxyController::class, 'alivelist']);
+                 $route->post('status', [UniProxyController::class, 'status']);
+diff --git a/app/Http/Routes/V2/ServerRoute.php b/app/Http/Routes/V2/ServerRoute.php
+--- a/app/Http/Routes/V2/ServerRoute.php
++++ b/app/Http/Routes/V2/ServerRoute.php
+@@ -21,6 +21,7 @@
+             $route->get('config', [UniProxyController::class, 'config']);
+             $route->get('user', [UniProxyController::class, 'user']);
+             $route->post('push', [UniProxyController::class, 'push']);
++            $route->post('alive-v1', [UniProxyController::class, 'aliveV1']);
+             $route->post('alive', [UniProxyController::class, 'alive']);
+             $route->get('alivelist', [UniProxyController::class, 'alivelist']);
+             $route->post('status', [UniProxyController::class, 'status']);
+diff --git a/app/Services/DeviceStateService.php b/app/Services/DeviceStateService.php
+--- a/app/Services/DeviceStateService.php
++++ b/app/Services/DeviceStateService.php
+@@ -10,198 +10,285 @@
+ {
+     private const PREFIX = 'user_devices:';
+     private const TTL = 300;                     // device state ttl
+-    private const DB_THROTTLE = 10;             // update db throttle
+-
+-    /**
+-     * 移除 Redis key 的前缀
+-     */
+-    private function removeRedisPrefix(string $key): string
+-    {
+-        $prefix = config('database.redis.options.prefix', '');
+-        return $prefix ? substr($key, strlen($prefix)) : $key;
+-    }
+-
+-    /**
+-     * 批量设置设备
+-     * 用于 HTTP /alive 和 WebSocket report.devices
+-     */
++    private const BATCH = 128;
++
++    // Legacy fields remain node:IP => timestamp. Replace only the reporting
++    // node atomically; a different node refreshing the key cannot renew them.
++    private const REPLACE = <<<'LUA'
++local fields = redis.call('HGETALL', KEYS[1])
++local prefix = ARGV[1] .. ':'
++for i = 1,#fields,2 do
++    if string.sub(fields[i], 1, #prefix) == prefix or
++       (tonumber(fields[i+1]) or 0) <= tonumber(ARGV[2]) - tonumber(ARGV[3]) then
++        redis.call('HDEL', KEYS[1], fields[i])
++    end
++end
++for i = 4,#ARGV do
++    redis.call('HSET', KEYS[1], prefix .. ARGV[i], ARGV[2])
++end
++if #ARGV > 3 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
++return 1
++LUA;
++
++    // A tombstone has the same lifetime as a nonempty snapshot. Older
++    // packets and identical retries cannot refresh it or resurrect an IP.
++    private const SNAPSHOT = <<<'LUA'
++local old = redis.call('HGET', KEYS[1], ARGV[1])
++if old and cjson.decode(old).ms >= tonumber(ARGV[2]) then return 0 end
++local rows = redis.call('HGETALL', KEYS[1])
++for i = 1,#rows,2 do
++    if cjson.decode(rows[i+1]).ms <= tonumber(ARGV[5]) then
++        redis.call('HDEL', KEYS[1], rows[i])
++    end
++end
++redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
++redis.call('EXPIRE', KEYS[1], ARGV[4])
++return 1
++LUA;
++
+     public function setDevices(int $userId, int $nodeId, array $ips): void
+     {
+-        $key = self::PREFIX . $userId;
+-        $timestamp = time();
+-
+-        $this->removeNodeDevices($nodeId, $userId);
+-
+-        // Normalize: strip port suffix and deduplicate
+-        $ips = array_values(array_unique(array_map([self::class, 'normalizeIP'], $ips)));
+-
+-        if (!empty($ips)) {
+-            $fields = [];
+-            foreach ($ips as $ip) {
+-                $fields["{$nodeId}:{$ip}"] = $timestamp;
+-            }
+-            Redis::hMset($key, $fields);
+-            Redis::expire($key, self::TTL);
+-        }
+-
++        $this->replace($nodeId, $userId, self::normalize($ips));
+         $this->notifyUpdate($userId);
+     }
+ 
+-    /**
+-     * 获取某节点的所有设备数据
+-     * 返回: {userId: [ip1, ip2, ...], ...}
+-     */
++    private function replace(int $nodeId, int $userId, array $ips): void
++    {
++        $now = time();
++        if ((int) Redis::eval(self::REPLACE, 1, self::PREFIX . $userId, $nodeId, $now, self::TTL, ...$ips) !== 1) {
++            throw new \RuntimeException('Device update not committed');
++        }
++        $key = "device_members:$nodeId";
++        Redis::pipeline(function ($pipe) use ($key, $ips, $userId, $now) {
++            if ($ips) {
++                $pipe->zadd($key, $now, (string) $userId);
++                $pipe->expire($key, self::TTL);
++                $pipe->zremrangebyscore($key, '-inf', $now - self::TTL);
++            } else {
++                $pipe->zrem($key, (string) $userId);
++            }
++        });
++    }
++
++    public static function epoch(int $uid, string $uuid): string
++    {
++        return hash_hmac('sha256', "arinode-source-v1/$uid", $uuid);
++    }
++
++    // Only called with server-authorized users. Store v1 separately so a
++    // legacy reader can never mistake metadata for another source IP.
++    public function acceptSnapshot(int $node, array $data, Collection $users, int $now): void
++    {
++        $ms = $data['observed_ms'] ?? null;
++        if (!is_int($ms) || $ms <= ($now - self::TTL) * 1000 || $ms > ($now + 10) * 1000 ||
++            !is_array($data['epochs'] ?? null) || !is_array($data['alive'] ?? null)) {
++            throw new \InvalidArgumentException('Invalid source snapshot');
++        }
++        $users = $users->keyBy('id');
++        $updates = [];
++        foreach ($data['alive'] as $uid => $ips) {
++            if (!is_int($uid) || $uid < 1 || !is_array($ips) || !array_is_list($ips) ||
++                !is_string($data['epochs'][$uid] ?? null)) {
++                throw new \InvalidArgumentException('Invalid source row');
++            }
++            $user = $users->get($uid);
++            if (!$user || !hash_equals(self::epoch($uid, $user->uuid), $data['epochs'][$uid])) {
++                continue; // obsolete generation or revoked permission
++            }
++            $normalized = self::normalize($ips);
++            if ($ips && !$normalized) {
++                throw new \InvalidArgumentException('Invalid source address');
++            }
++            $updates[$uid] = json_encode(['ms' => $ms, 'epoch' => $data['epochs'][$uid],
++                'ips' => $normalized], JSON_THROW_ON_ERROR);
++        }
++        $changed = [];
++        foreach ($updates as $uid => $row) {
++            $result = Redis::eval(self::SNAPSHOT, 1, "device_sources:$uid", $node, $ms, $row,
++                self::TTL + 10, ($now - self::TTL) * 1000);
++            if ($result === false || $result === null) {
++                throw new \RuntimeException('Source snapshot not committed');
++            }
++            if ((int) $result === 1) {
++                $changed[] = $uid;
++            }
++        }
++        $live = $this->getUsersDevices($changed);
++        foreach ($changed as $uid) {
++            $this->publishCount($uid, count($live[$uid] ?? []));
++        }
++    }
++
+     public function getNodeDevices(int $nodeId): array
+     {
+-        $keys = Redis::keys(self::PREFIX . '*');
+-        $prefix = "{$nodeId}:";
++        // WS reports are full snapshots. The rolling index replaces the
++        // global key scan. Pre-upgrade fields without an index expire normally.
++        $now = time();
++        $ids = Redis::zrangebyscore("device_members:$nodeId", $now - self::TTL + 1, $now);
+         $result = [];
+-        foreach ($keys as $key) {
+-            $actualKey = $this->removeRedisPrefix($key);
+-            $uid = (int) substr($actualKey, strlen(self::PREFIX));
+-            $data = Redis::hgetall($actualKey);
+-            foreach ($data as $field => $timestamp) {
+-                if (str_starts_with($field, $prefix)) {
+-                    $ip = substr($field, strlen($prefix));
+-                    $result[$uid][] = $ip;
+-                }
+-            }
+-        }
+-
++        foreach (array_chunk($ids, self::BATCH) as $chunk) {
++            $rows = Redis::pipeline(function ($pipe) use ($chunk) {
++                foreach ($chunk as $id) {
++                    $pipe->hgetall(self::PREFIX . $id);
++                }
++            });
++            foreach ($chunk as $i => $uid) {
++                $ips = self::peers($rows[$i], [], '', $now, $nodeId);
++                if ($ips) {
++                    $result[$uid] = $ips;
++                }
++            }
++        }
+         return $result;
+     }
+ 
+-    /**
+-     * 删除某节点某用户的设备
+-     */
+     public function removeNodeDevices(int $nodeId, int $userId): void
+     {
+-        $key = self::PREFIX . $userId;
+-        $prefix = "{$nodeId}:";
+-
+-        foreach (Redis::hkeys($key) as $field) {
+-            if (str_starts_with($field, $prefix)) {
+-                Redis::hdel($key, $field);
+-            }
+-        }
+-    }
+-
+-    /**
+-     * 清除节点所有设备数据（用于节点断开连接）
+-     */
++        $this->replace($nodeId, $userId, []);
++    }
++
+     public function clearAllNodeDevices(int $nodeId): array
+     {
+-        $oldDevices = $this->getNodeDevices($nodeId);
+-        $prefix = "{$nodeId}:";
+-
+-        foreach ($oldDevices as $userId => $ips) {
+-            $key = self::PREFIX . $userId;
+-            foreach (Redis::hkeys($key) as $field) {
+-                if (str_starts_with($field, $prefix)) {
+-                    Redis::hdel($key, $field);
+-                }
+-            }
+-            $this->notifyUpdate($userId);
+-        }
+-
+-        return array_keys($oldDevices);
+-    }
+-
+-    /**
+-     * get user device count (deduplicated by IP, filter expired data)
+-     */
++        $uids = array_keys($this->getNodeDevices($nodeId));
++        foreach ($uids as $uid) {
++            $this->removeNodeDevices($nodeId, $uid);
++            $this->notifyUpdate($uid);
++        }
++        return $uids;
++    }
++
+     public function getDeviceCount(int $userId): int
+     {
+-        $data = Redis::hgetall(self::PREFIX . $userId);
+-        $now = time();
+-        $ips = [];
+-
+-        foreach ($data as $field => $timestamp) {
+-            if ($now - $timestamp <= self::TTL) {
+-                $ips[] = substr($field, strpos($field, ':') + 1);
+-            }
+-        }
+-
+-        return count(array_unique($ips));
+-    }
+-
+-    /**
+-     * get user device count (for alivelist interface)
+-     */
++        return count($this->getUsersDevices([$userId])[$userId] ?? []);
++    }
++
+     public function getAliveList(Collection $users): array
+     {
+-        if ($users->isEmpty()) {
+-            return [];
+-        }
+-
+-        $result = [];
+-        foreach ($users as $user) {
+-            $count = $this->getDeviceCount($user->id);
+-            if ($count > 0) {
+-                $result[$user->id] = $count;
+-            }
+-        }
+-
+-        return $result;
+-    }
+-
+-    /**
+-     * get devices of multiple users (for sync.devices, filter expired data)
+-     */
++        return array_map('count', $this->getUsersDevices($users->pluck('id')->all()));
++    }
++
+     public function getUsersDevices(array $userIds): array
+     {
+         $result = [];
+         $now = time();
+-        foreach ($userIds as $userId) {
+-            $data = Redis::hgetall(self::PREFIX . $userId);
+-            if (!empty($data)) {
+-                $ips = [];
+-                foreach ($data as $field => $timestamp) {
+-                    if ($now - $timestamp <= self::TTL) {
+-                        $ips[] = substr($field, strpos($field, ':') + 1);
+-                    }
+-                }
+-                if (!empty($ips)) {
+-                    $result[$userId] = array_values(array_unique($ips));
+-                }
+-            }
+-        }
+-
++        foreach (array_chunk(array_unique($userIds), self::BATCH) as $chunk) {
++            $rows = Redis::pipeline(function ($pipe) use ($chunk) {
++                foreach ($chunk as $id) {
++                    $pipe->hgetall(self::PREFIX . $id);
++                    $pipe->hgetall("device_sources:$id");
++                }
++            });
++            $signed = [];
++            foreach ($chunk as $i => $id) {
++                if ($rows[2 * $i + 1]) {
++                    $signed[] = $id;
++                }
++            }
++            $epochs = $signed ? $this->currentEpochs($signed) : [];
++            foreach ($chunk as $i => $id) {
++                $ips = self::peers($rows[2 * $i], $rows[2 * $i + 1], $epochs[$id] ?? '', $now);
++                if ($ips) {
++                    $result[$id] = $ips;
++                }
++            }
++        }
+         return $result;
+     }
+ 
+-    /**
+-     * Strip port from IP address: "1.2.3.4:12345" → "1.2.3.4", "[::1]:443" → "::1"
+-     */
+-    private static function normalizeIP(string $ip): string
+-    {
+-        // [IPv6]:port
+-        if (preg_match('/^\[(.+)\]:\d+$/', $ip, $m)) {
+-            return $m[1];
+-        }
+-        // IPv4:port
+-        if (preg_match('/^(\d+\.\d+\.\d+\.\d+):\d+$/', $ip, $m)) {
+-            return $m[1];
+-        }
+-        return $ip;
+-    }
+-
+-    /**
+-     * notify update (throttle control)
+-     */
++    protected function currentEpochs(array $ids): array
++    {
++        $epochs = [];
++        foreach (User::query()->whereIn('id', $ids)->where('banned', 0)->whereRaw('u + d < transfer_enable')
++            ->where(fn($q) => $q->whereNull('expired_at')->orWhere('expired_at', '>=', time()))
++            ->pluck('uuid', 'id') as $id => $uuid) {
++            $epochs[$id] = self::epoch($id, $uuid);
++        }
++        return $epochs;
++    }
++
++    public static function peers(array $legacy, array $signed, string $epoch, int $now, ?int $only = null): array
++    {
++        $ips = [];
++        foreach ($signed as $node => $raw) {
++            $row = json_decode($raw, true);
++            if ($epoch !== '' && ($row['epoch'] ?? null) === $epoch &&
++                ($row['ms'] ?? 0) > ($now - self::TTL) * 1000 && $row['ms'] <= ($now + 10) * 1000) {
++                foreach ($row['ips'] as $ip) {
++                    $ips[] = $ip;
++                }
++            }
++        }
++        foreach ($legacy as $field => $timestamp) {
++            [$node, $ip] = array_pad(explode(':', $field, 2), 2, '');
++            if (!ctype_digit($node) || (int)$node <= 0 || ($only !== null && (int)$node !== $only) ||
++                !ctype_digit((string)$timestamp) || $timestamp > $now || $timestamp <= $now - self::TTL) {
++                continue;
++            }
++            // A delayed unversioned report must not override a still-live
++            // v1 observation or tombstone, even after a credential change.
++            if (isset($signed[$node]) && (json_decode($signed[$node], true)['ms'] ?? 0) > ($now - self::TTL) * 1000) {
++                continue;
++            }
++            $ips[] = $ip;
++        }
++        return self::normalize($ips);
++    }
++
++    private static function normalize(array $ips): array
++    {
++        $result = [];
++        foreach ($ips as $ip) {
++            if (!is_string($ip)) {
++                continue;
++            }
++            if (preg_match('/^(?:\[([^\]]+)\]|([0-9.]+)):(\d{1,5})$/D', $ip, $m)) {
++                if ((int)$m[3] > 65535) {
++                    continue;
++                }
++                $ip = $m[1] ?: $m[2];
++            }
++            if (str_contains($ip, '%') && str_contains($ip, ':')) {
++                $ip = explode('%', $ip, 2)[0];
++            }
++            $binary = @inet_pton($ip);
++            if ($binary === false) {
++                continue;
++            }
++            if (strlen($binary) === 16 && substr($binary, 0, 12) === str_repeat("\0", 10) . "\xff\xff") {
++                $binary = substr($binary, 12);
++            }
++            $first = ord($binary[0]);
++            if ($binary === str_repeat("\0", strlen($binary)) || (strlen($binary) === 4 ? ($first >= 224 && $first <= 239) : $first === 255)) {
++                continue;
++            }
++            $result[inet_ntop($binary)] = true;
++        }
++        return array_keys($result);
++    }
++
++    // Preserve the dashboard's recent-traffic scope; never sum stale DB counts.
++    public function recentDeviceCount(): int
++    {
++        return \Illuminate\Support\Facades\Cache::remember('source-count:recent:v1', 10, function () {
++            $count = 0;
++            User::query()->where('t', '>=', time() - 600)->select('id')
++                ->chunkById(self::BATCH, function ($users) use (&$count) {
++                    $count += array_sum($this->getAliveList($users));
++                });
++            return $count;
++        });
++    }
++
+     public function notifyUpdate(int $userId): void
+     {
+-        $dbThrottleKey = "device:db_throttle:{$userId}";
+-
+-        // if (Redis::setnx($dbThrottleKey, 1)) {
+-        //     Redis::expire($dbThrottleKey, self::DB_THROTTLE);
+-
+-            User::query()
+-                ->whereKey($userId)
+-                ->update([
+-                    'online_count' => $this->getDeviceCount($userId),
+-                    'last_online_at' => now(),
+-                ]);
+-        // }
++        $this->publishCount($userId, $this->getDeviceCount($userId));
++    }
++
++    protected function publishCount(int $userId, int $count): void
++    {
++        User::query()->whereKey($userId)->update([
++            'online_count' => $count,
++            'last_online_at' => now(),
++        ]);
+     }
+ }
+diff --git a/app/WebSocket/NodeEventHandlers.php b/app/WebSocket/NodeEventHandlers.php
+--- a/app/WebSocket/NodeEventHandlers.php
++++ b/app/WebSocket/NodeEventHandlers.php
+@@ -43,6 +43,9 @@
+      */
+     public static function handleDeviceReport(TcpConnection $conn, int $nodeId, array $data): void
+     {
++        if (NodeRegistry::get($nodeId) !== $conn) {
++            return;
++        }
+         $service = app(DeviceStateService::class);
+ 
+         if (isset($data['devices']) && is_array($data['devices'])) {
+diff --git a/app/WebSocket/NodeWorker.php b/app/WebSocket/NodeWorker.php
+--- a/app/WebSocket/NodeWorker.php
++++ b/app/WebSocket/NodeWorker.php
+@@ -305,13 +305,13 @@
+         if (!empty($conn->machineNodeIds)) {
+             $machineId = $conn->machineId ?? 'unknown';
+             foreach ($conn->machineNodeIds as $nodeId) {
++                if (NodeRegistry::get($nodeId) !== $conn) {
++                    continue;
++                }
+                 NodeRegistry::remove($nodeId, $conn);
+                 Cache::forget("node_ws_alive:{$nodeId}");
+ 
+-                $affectedUserIds = $service->clearAllNodeDevices($nodeId);
+-                foreach ($affectedUserIds as $userId) {
+-                    $service->notifyUpdate($userId);
+-                }
++                $service->clearAllNodeDevices($nodeId);
+             }
+ 
+             if (!empty($conn->machineId)) {
+@@ -329,13 +329,13 @@
+         // 旧模式：单节点
+         if (!empty($conn->nodeId)) {
+             $nodeId = $conn->nodeId;
++            if (NodeRegistry::get($nodeId) !== $conn) {
++                return;
++            }
+             NodeRegistry::remove($nodeId, $conn);
+             Cache::forget("node_ws_alive:{$nodeId}");
+ 
+             $affectedUserIds = $service->clearAllNodeDevices($nodeId);
+-            foreach ($affectedUserIds as $userId) {
+-                $service->notifyUpdate($userId);
+-            }
+ 
+             Log::debug("[WS] Node#{$nodeId} disconnected", [
+                 'total' => NodeRegistry::count(),
+diff --git a/tests/SourceSnapshotTest.php b/tests/SourceSnapshotTest.php
+new file mode 100644
+--- /dev/null
++++ b/tests/SourceSnapshotTest.php
+@@ -0,0 +1,147 @@
++<?php
++// Use the Illuminate test dependencies from integrations/xboard/tests.
++// Entirely in memory. The facade double models atomic eval transitions;
++// this does not exercise Redis, the PHP Redis driver, SQL or Workerman.
++namespace Workerman\Connection {
++    class TcpConnection { public function close(): void {} }
++}
++namespace {
++require getenv('ILLUMINATE_AUTOLOAD') ?: __DIR__.'/../vendor/autoload.php';
++require __DIR__.'/../app/Services/DeviceStateService.php';
++require __DIR__.'/../app/Services/NodeRegistry.php';
++require __DIR__.'/../app/WebSocket/NodeEventHandlers.php';
++
++use Illuminate\Support\Facades\Redis;
++use App\Services\DeviceStateService as D;
++use App\Services\NodeRegistry;
++use Workerman\Connection\TcpConnection;
++
++function check($value, $name) {
++    if (!$value) throw new RuntimeException($name);
++}
++
++class MemoryStore {
++    public array $hashes = [], $index = [];
++    public int $reads = 0, $maxBatch = 0;
++    public function pipeline($fn) {
++        $queue = new class($this) {
++            public array $rows = [];
++            public function __construct(public MemoryStore $db) {}
++            public function hgetall($key) { $this->rows[] = $this->db->hashes[$key] ?? []; }
++            public function zadd($key,$now,$id) { $this->db->index[$key][$id]=$now; }
++            public function zrem($key,$id) { unset($this->db->index[$key][$id]); }
++            public function zremrangebyscore(...$args) {}
++            public function expire(...$args) {}
++        };
++        $fn($queue);
++        if ($queue->rows) {
++            $this->reads++;
++            $this->maxBatch = max($this->maxBatch, count($queue->rows));
++        }
++        return $queue->rows;
++    }
++    public function sadd(...$args) {}
++    public function zrangebyscore($key,$min,$max) {
++        return array_keys(array_filter($this->index[$key] ?? [],fn($t)=>$min <= $t && $t <= $max));
++    }
++    public function eval($script,$num,$key,$node,$time,$value,...$ips) {
++        check($num === 1, 'single key operation');
++        if (str_starts_with($key,'device_sources:')) {
++            $previous = $this->hashes[$key][$node] ?? '{}';
++            if ((json_decode($previous,true)['ms'] ?? 0) >= $time) return 0;
++            $this->hashes[$key][$node] = $value;
++        } else {
++            foreach ($this->hashes[$key] ?? [] as $f=>$t) {
++                if (str_starts_with($f,"$node:") || $t <= $time-$value) unset($this->hashes[$key][$f]);
++            }
++            foreach ($ips as $ip) $this->hashes[$key]["$node:$ip"]=$time;
++        }
++        return 1;
++    }
++}
++class Service extends D {
++    public array $epochs = [];
++    public int $writes = 0;
++    protected function currentEpochs(array $ids): array {return array_intersect_key($this->epochs,array_flip($ids));}
++    protected function publishCount(int $userId, int $count): void {$this->writes++;}
++}
++$db = new MemoryStore;
++Redis::swap($db);
++$d = new Service;
++$now = time();
++$legacy = ['2:192.0.2.2:77'=>$now, '3:[::ffff:192.0.2.2]:12'=>$now, '4:2001:db8::1'=>$now,
++    '4:2001:0db8:0:0::1'=>$now, '4:192.0.2.5'=>$now-300, '2:192.0.2.6'=>$now-299,
++    '4:not-an-ip'=>$now, '2:192.0.2.7'=>$now+1];
++check(count(D::peers($legacy,[],'',$now)) === 3,'canonical identity + TTL boundary');
++check(D::peers($legacy,[],'',$now+302) === [],'silent expiry');
++$users = collect([(object)['id'=>42,'uuid'=>'test','online_count'=>6]]);
++foreach (range(1,6) as $n) $db->hashes['user_devices:42']["$n:192.0.2.$n"]=$now;
++check($d->getAliveList($users)===[42=>6], 'initial six sources');
++foreach ($db->hashes['user_devices:42'] as $f=>$t) $db->hashes['user_devices:42'][$f]-=301;
++check($d->getAliveList($users)===[] && $d->getDeviceCount(42)===0 && $d->writes===0, 'UI expires with DB still 6');
++$db->hashes['user_devices:42']['7:192.0.2.7']=$now;
++check($d->getDeviceCount(42)===1,'fresh sibling does not revive old fields');
++$d->setDevices(42,2,['192.0.2.1']);
++$d->setDevices(42,3,['::ffff:192.0.2.1']);
++check($d->getDeviceCount(42)===2, 'replicas count once');
++$d->setDevices(42,2,[]);
++check($d->getDeviceCount(42)===2, 'explicit empty preserves sibling');
++$d->clearAllNodeDevices(3);
++check($d->getDeviceCount(42)===1,'node disconnect');
++$epoch=D::epoch(42,'test');
++$d->epochs[42]=$epoch;
++$packet = fn($ms,$ips,$token)=>['observed_ms'=>$ms,'alive'=>[42=>$ips],'epochs'=>[42=>$token]];
++$ms=$now*1000;
++$set=$packet($ms,['192.0.2.9'],$epoch);
++$clear=$packet($ms+1,[],$epoch);
++$d->acceptSnapshot(7,$set,$users,$now);
++check($d->getUsersDevices([42])===[42=>['192.0.2.9']],'same-node versioned replacement');
++$d->acceptSnapshot(7,$clear,$users,$now);
++$writes=$d->writes;
++$d->acceptSnapshot(7,$set,$users,$now);
++$d->acceptSnapshot(7,$clear,$users,$now);
++check(!$d->getDeviceCount(42)&&$d->writes===$writes,'delayed/duplicate ACK');
++foreach (range(1,20) as $round) {
++    $tasks=[];
++    foreach (range(0,7) as $i) {
++        $row=$packet($ms+10*$round+$i, $i===7 ? [] : ['192.0.2.1'],$epoch);
++        $tasks[]=new Fiber(function () use($row,$d,$users,$now){
++            Fiber::suspend();
++            $d->acceptSnapshot(7,$row,$users,$now);
++        });
++    }
++    foreach($tasks as $task) $task->start();
++    shuffle($tasks);
++    foreach($tasks as $task) $task->resume();
++    check(!$d->getDeviceCount(42),'out-of-order latest tombstone wins');
++}
++$d->acceptSnapshot(7,$packet($ms+500,['192.0.2.9'],$epoch),$users,$now);
++$d->epochs[42]=D::epoch(42,'rotation');
++$users[0]->uuid='rotation';
++$d->acceptSnapshot(7,$packet($ms+501,['192.0.2.9'],$epoch),$users,$now);
++check(!$d->getDeviceCount(42),'old generation invisible and rejected');
++$d->acceptSnapshot(7,$packet($ms+502,['192.0.2.10'],$d->epochs[42]),$users,$now);
++check($d->getDeviceCount(42)===1,'new generation permitted');
++$d->epochs=[];
++check(!$d->getDeviceCount(42),'deleted or banned generation invisible');
++function app($class) { global $d; return $d; }
++\Illuminate\Support\Facades\Log::swap(new class { public function debug($message) {} });
++$old=new TcpConnection;
++$new=new TcpConnection;
++NodeRegistry::add(5,$old);
++NodeRegistry::add(5,$new);
++\App\WebSocket\NodeEventHandlers::handleDeviceReport($new,5,['devices'=>[80=>['192.0.2.80'],81=>['192.0.2.81']]]);
++\App\WebSocket\NodeEventHandlers::handleDeviceReport($old,5,['devices'=>[]]);
++check($d->getDeviceCount(80)===1,'old WS cannot clear new');
++\App\WebSocket\NodeEventHandlers::handleDeviceReport($new,5,['devices'=>[81=>['192.0.2.81']]]);
++check(!$d->getDeviceCount(80) && $d->getDeviceCount(81)===1,'omitted UID cleared in WS full snapshot');
++\App\WebSocket\NodeEventHandlers::handleDeviceReport($new,5,['devices'=>[]]);
++check(!$d->getDeviceCount(81),'WS full empty');
++check(NodeRegistry::get(5)===$new,'late WS message');
++$db->reads=$db->maxBatch=0;
++$start=hrtime(true);
++$d->getUsersDevices(range(1,1025));
++check($db->reads===9 && $db->maxBatch<=256, 'bounded pipelines');
++printf("PASS fresh/expired, dedup, empty, WS, epoch, ACK, 160 scheduled reports; 1025 UIDs in %d mock pipelines, %.3f ms\n",
++    $db->reads,(hrtime(true)-$start)/1e6);
++}

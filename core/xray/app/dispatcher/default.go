@@ -197,11 +197,8 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			network == net.Network_TCP,
-			sessionInbound.Source.Network == net.Network_TCP)
-		if reject {
+		w, release := limit.AcquireSource(user.Email, sessionInbound.Source.Address.IP().String())
+		if release == nil {
 			errors.LogInfo(ctx, "user limited by connection or IP policy")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
@@ -210,7 +207,6 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			return nil, nil, nil, errors.New("user limited by connection or IP policy")
 		}
 		managed := &ManagedWriter{}
-		ip := sessionInbound.Source.Address.IP().String()
 		downWriter := &deviceWriter{writer: downlinkWriter}
 		upWriter := &deviceWriter{writer: uplinkWriter}
 		managed.writer = upWriter
@@ -222,8 +218,8 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			}
 		}
 		if !d.registerLink(sessionInbound.Tag, user, managed, outboundLink.Reader, func(ts *counter.TrafficStorage) {
-			upWriter.release = managed.trackHalf(limit.TrackDeviceIP(user.Email, ip))
-			downWriter.release = managed.trackHalf(limit.TrackDeviceIP(user.Email, ip))
+			upWriter.release = managed.trackHalf(release)
+			downWriter.release = managed.trackHalf(release)
 			inboundLink.Writer, outboundLink.Writer = managed, downWriter
 			if w != nil {
 				sessionInbound.CanSpliceCopy = 3
@@ -233,6 +229,7 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			inboundLink.Writer = &dispatcher.SizeStatWriter{Counter: ts.XrayUplink(), Writer: inboundLink.Writer}
 			outboundLink.Writer = &dispatcher.SizeStatWriter{Counter: ts.XrayDownlink(), Writer: outboundLink.Writer}
 		}) {
+			release()
 			common.Interrupt(uplinkReader)
 			common.Interrupt(downlinkReader)
 			return nil, nil, nil, errors.New("user authorization withdrawn")
@@ -379,18 +376,14 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			destination.Network == net.Network_TCP,
-			sessionInbound.Source.Network == net.Network_TCP)
-		if reject {
+		w, release := limit.AcquireSource(user.Email, sessionInbound.Source.Address.IP().String())
+		if release == nil {
 			errors.LogInfo(ctx, "user limited by connection or IP policy")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
 			return errors.New("user limited by connection or IP policy")
 		}
 		rawReader, rawWriter := outbound.Reader, outbound.Writer
-		ip := sessionInbound.Source.Address.IP().String()
 		managed := &ManagedWriter{}
 		writer := &deviceWriter{writer: rawWriter}
 		timed, ok := rawReader.(buf.TimeoutReader)
@@ -409,8 +402,8 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			upstream = &cachedReader{reader: reader}
 		}
 		if !d.registerLink(sessionInbound.Tag, user, managed, upstream, func(ts *counter.TrafficStorage) {
-			writer.release = managed.trackHalf(limit.TrackDeviceIP(user.Email, ip))
-			reader.Release = managed.trackHalf(limit.TrackDeviceIP(user.Email, ip))
+			writer.release = managed.trackHalf(release)
+			reader.Release = managed.trackHalf(release)
 			reader.Add = ts.AddUp
 			outbound.Reader = upstream
 			outbound.Writer = managed
@@ -420,6 +413,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			}
 			outbound.Writer = &dispatcher.SizeStatWriter{Counter: ts.XrayDownlink(), Writer: outbound.Writer}
 		}) {
+			release()
 			common.Close(rawWriter)
 			common.Interrupt(rawReader)
 			return errors.New("user authorization withdrawn")

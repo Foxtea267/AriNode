@@ -73,11 +73,15 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 		return nil
 	}
 	// Alive/config requests must not delay applying a valid revocation snapshot.
+	previous := c.apiClient.AliveStatus
 	newA, aliveErr := c.apiClient.GetUserAlive()
+	if previous != c.apiClient.AliveStatus && aliveErr == nil {
+		log.WithFields(log.Fields{"node_id": c.apiClient.NodeId, "source_snapshot": c.apiClient.AliveStatus}).Info("Online source snapshot mode changed")
+	}
 	if aliveErr != nil {
 		log.WithError(aliveErr).WithField("tag", c.tag).Error("Get alive list failed")
 	} else {
-		c.limiter.SetAliveList(newA, c.apiClient.AliveIPs)
+		c.limiter.SetAliveSnapshot(newA, c.apiClient.AliveIPs, c.apiClient.AliveAt)
 		c.aliveMap = newA
 	}
 	newN, err := c.apiClient.GetNodeInfo()
@@ -105,7 +109,7 @@ func (c *Controller) nodeInfoMonitor() (err error) {
 
 func (c *Controller) applyUserList(newU []panel.UserInfo, newA map[int]int) error {
 	if newA != nil {
-		c.limiter.SetAliveList(newA, c.apiClient.AliveIPs)
+		c.limiter.SetAliveSnapshot(newA, c.apiClient.AliveIPs, c.apiClient.AliveAt)
 		c.aliveMap = newA
 	}
 	// node no changed, check users
@@ -158,6 +162,10 @@ func (c *Controller) applyUserList(newU []panel.UserInfo, newA map[int]int) erro
 }
 
 func (c *Controller) reloadNode(next *panel.NodeInfo, users []panel.UserInfo, alive map[int]int) error {
+	// Do not swap the core/limiter while a report is collecting state.
+	// Authorization updates still take effect before this lock.
+	c.userReportMu.Lock()
+	defer c.userReportMu.Unlock()
 	if users == nil {
 		users = c.userList
 	}
@@ -245,7 +253,7 @@ func (c *Controller) reloadNode(next *panel.NodeInfo, users []panel.UserInfo, al
 		limiter.DeleteLimiter(oldTag)
 	}
 	c.limiter = limiter.AddLimiter(newTag, &c.LimitConfig, users, alive)
-	c.limiter.SetAliveList(alive, c.apiClient.AliveIPs)
+	c.limiter.SetAliveSnapshot(alive, c.apiClient.AliveIPs, c.apiClient.AliveAt)
 	if err := c.limiter.UpdateRule(next.LimiterRules()); err != nil {
 		return fmt.Errorf("update rule: %w", err)
 	}

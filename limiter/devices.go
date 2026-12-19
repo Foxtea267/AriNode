@@ -1,7 +1,6 @@
 package limiter
 
 import (
-	"net/netip"
 	"sync"
 )
 
@@ -13,21 +12,21 @@ type deviceIdentity struct {
 type deviceSession struct {
 	uid  int
 	refs int
+	seen bool
 }
 
 // TrackDeviceIP tracks one accepted connection (or half of an Xray link).
 // The returned release is safe to call more than once. Counts are per UID + IP,
 // not per connection, server replica, source port or textual IPv6 spelling.
 func (l *Limiter) TrackDeviceIP(user, ip string) func() {
-	address, err := netip.ParseAddr(ip)
-	if err != nil {
-		return func() {}
-	}
-	ip = address.Unmap().WithZone("").String()
 	l.aliveMu.Lock()
+	defer l.aliveMu.Unlock()
+	return l.trackLocked(user, canonicalDeviceIP(ip))
+}
+
+func (l *Limiter) trackLocked(user, ip string) func() {
 	info, ok := l.UserLimitInfo.Load(user)
-	if !ok {
-		l.aliveMu.Unlock()
+	if !ok || ip == "" {
 		return func() {}
 	}
 	if l.activeDevices == nil {
@@ -42,7 +41,6 @@ func (l *Limiter) TrackDeviceIP(user, ip string) func() {
 		l.activeDevices[user][ip] = entry
 	}
 	entry.refs++
-	l.aliveMu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -54,6 +52,7 @@ func (l *Limiter) TrackDeviceIP(user, ip string) func() {
 			entry.refs--
 			if entry.refs == 0 {
 				delete(l.activeDevices[user], ip)
+				delete(l.recent[entry.uid], ip)
 				// Admission remembers an IP until the next report, but a
 				// tracked connection supplies its actual lifetime. Once its
 				// last session closes, do not publish that admission again.

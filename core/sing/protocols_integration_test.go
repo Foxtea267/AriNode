@@ -155,7 +155,7 @@ func TestAllSingProtocolsAuthenticatedForwarding(t *testing.T) {
 			}
 			defer server.Close()
 			limiter.Init()
-			users := []panel.UserInfo{{Id: 1, Uuid: uuid, SpeedLimit: tc.speedLimit}}
+			users := []panel.UserInfo{{Id: 1, Uuid: uuid, DeviceLimit: 1, SpeedLimit: tc.speedLimit}}
 			nodeLimiter := limiter.AddLimiter(tc.name, &conf.LimitConfig{}, users, map[int]int{})
 			defer limiter.DeleteLimiter(tc.name)
 			if err := server.AddNode(tc.name, info, &conf.Options{ListenIP: "127.0.0.1", SingOptions: conf.NewSingOptions(), CertConfig: conf.NewCertConfig()}); err != nil {

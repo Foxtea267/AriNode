@@ -111,29 +111,36 @@ func (c *Controller) sendPendingUserTraffic() error {
 	return nil
 }
 
+func (c *Controller) reportableSources(online []panel.OnlineUser, userTraffic []panel.UserTraffic) []panel.OnlineUser {
+	// The byte threshold is per UID. It can defer a first observation, but
+	// never exempts a connection from admission or hides a persistent peer.
+	totals := make(map[int]int64)
+	for _, row := range userTraffic {
+		totals[row.UID] += row.Upload + row.Download
+	}
+	result := online[:0]
+	for _, peer := range online {
+		if peer.Established || totals[peer.UID] >= c.Options.DeviceOnlineMinTraffic*1000 {
+			result = append(result, peer)
+		}
+	}
+	return result
+}
+
 func (c *Controller) reportOnlineDevices(userTraffic []panel.UserTraffic) error {
 	onlineDevice, err := c.limiter.GetOnlineDevice()
 	if err != nil {
 		return err
 	}
-	// Preserve the configured traffic threshold used to exclude probe traffic.
-	var result []panel.OnlineUser
-	var nocountUID = make(map[int]struct{})
-	for _, traffic := range userTraffic {
-		total := traffic.Upload + traffic.Download
-		if total < int64(c.Options.DeviceOnlineMinTraffic*1000) {
-			nocountUID[traffic.UID] = struct{}{}
-		}
-	}
-	for _, online := range *onlineDevice {
-		if _, ok := nocountUID[online.UID]; !ok {
-			result = append(result, online)
-		}
-	}
 	data := make(map[int][]string)
-	for _, onlineuser := range result {
-		// json structure: { UID1:["ip1","ip2"],UID2:["ip3","ip4"] }
-		data[onlineuser.UID] = append(data[onlineuser.UID], onlineuser.IP)
+	if c.reportedEpoch == nil {
+		c.reportedEpoch = make(map[int]string)
+	}
+	reported := 0
+	for _, online := range c.reportableSources(*onlineDevice, userTraffic) {
+		data[online.UID] = append(data[online.UID], online.IP)
+		c.reportedEpoch[online.UID] = online.Epoch
+		reported++
 	}
 	uncertain := make(map[int]bool)
 	if c.Options.Core == "hysteria2" {
@@ -165,13 +172,15 @@ func (c *Controller) reportOnlineDevices(userTraffic []panel.UserTraffic) error 
 	for uid := range data {
 		c.reportedOnline[uid] = true
 	}
-	if err := c.apiClient.ReportNodeOnlineUsers(&data); err != nil {
+	if err := c.apiClient.ReportSources(data, c.reportedEpoch); err != nil {
 		return err
 	}
 	c.reportedOnline = uncertain
 	for uid, ips := range data {
 		if len(ips) > 0 {
 			c.reportedOnline[uid] = true
+		} else {
+			delete(c.reportedEpoch, uid)
 		}
 	}
 	activeUsers, clearedUsers := 0, 0
@@ -182,7 +191,7 @@ func (c *Controller) reportOnlineDevices(userTraffic []panel.UserTraffic) error 
 			clearedUsers++
 		}
 	}
-	log.WithFields(log.Fields{"tag": c.tag, "online_users": activeUsers, "device_ips": len(result), "cleared_users": clearedUsers}).Info("Report online devices")
+	log.WithFields(log.Fields{"tag": c.tag, "online_users": activeUsers, "device_ips": reported, "cleared_users": clearedUsers}).Info("Report online devices")
 	return nil
 }
 

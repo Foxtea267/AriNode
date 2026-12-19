@@ -32,8 +32,8 @@ func (w *ManagedWriter) Interrupt() { common.Interrupt(w.writer) }
 func (w *ManagedWriter) trackHalf(release func()) func() {
 	w.halves.Add(1)
 	return func() {
-		release()
 		if w.halves.Add(-1) == 0 {
+			release()
 			w.manager.RemoveWriter(w)
 		}
 	}

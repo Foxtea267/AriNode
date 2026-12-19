@@ -3,18 +3,21 @@ package panel
 import (
 	"bytes"
 	stdjson "encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
-	"encoding/json/v2"
-
+	"github.com/Foxtea267/AriNode/common/sourceip"
 	"github.com/vmihailenco/msgpack/v5"
 )
 
 type OnlineUser struct {
-	UID int
-	IP  string
+	Established bool
+	Epoch       string `json:"-"`
+	UID         int
+	IP          string
 }
 
 type UserInfo struct {
@@ -29,8 +32,9 @@ type UserListBody struct {
 }
 
 type AliveMap struct {
-	Alive map[int]int      `json:"alive"`
-	IPs   map[int][]string `json:"ips,omitempty"`
+	Version int              `json:"source_version,omitempty"`
+	Alive   map[int]int      `json:"alive"`
+	IPs     map[int][]string `json:"ips,omitempty"`
 }
 
 // Retry the full snapshot if applying a fetched user list to the core fails.
@@ -93,16 +97,83 @@ func (c *Client) GetUserList() ([]UserInfo, error) {
 	return userlist.Users, nil
 }
 
+// An absent count map is not proof that everyone is offline. Identity
+// enrichment may refine a count, never erase or lower a positive one.
+func (a *AliveMap) valid() bool {
+	if a.Alive == nil {
+		return false
+	}
+	for id, n := range a.Alive {
+		if id <= 0 || n < 0 {
+			return false
+		}
+	}
+	for id, peers := range a.IPs {
+		if id <= 0 || peers == nil {
+			return false
+		}
+		seen := map[string]bool{}
+		var ips []string
+		for _, raw := range peers {
+			ip := sourceip.Normalize(raw)
+			if ip == "" {
+				return false
+			}
+			if !seen[ip] {
+				ips = append(ips, ip)
+				seen[ip] = true
+			}
+		}
+		a.IPs[id] = ips
+		if a.Alive[id] < len(ips) {
+			a.Alive[id] = len(ips)
+		}
+	}
+	return true
+}
+
+func (c *Client) enrich(alive *AliveMap) string {
+	rich, err := c.client.R().Get("/api/v1/arinode/devices/alivelist")
+	if err != nil || rich == nil {
+		return "unavailable"
+	}
+	switch rich.StatusCode() {
+	case 404, 405:
+		return "missing"
+	case 401, 403:
+		return "forbidden"
+	case 200:
+	default:
+		return "unavailable"
+	}
+	var devices AliveMap
+	if json.Unmarshal(rich.Body(), &devices) != nil || !devices.valid() || devices.IPs == nil {
+		return "invalid"
+	}
+	for uid, n := range alive.Alive {
+		if n > 0 && (len(devices.IPs[uid]) < n || devices.Alive[uid] != len(devices.IPs[uid])) {
+			return "incomplete"
+		}
+	}
+	*alive = devices
+	return "identities"
+}
+
 // GetUserAlive will fetch the alive_ip count for users
 func (c *Client) GetUserAlive() (map[int]int, error) {
 	// Publish only a complete successful snapshot. A transport/TLS error must
 	// not clear the last valid device-limit state while other APIs are down.
+	c.AliveStatus = "unavailable"
+	if !c.AliveAt.IsZero() && time.Since(c.AliveAt) >= 5*time.Minute {
+		c.AliveStatus = "stale"
+	}
 	alive := &AliveMap{}
 	path := c.endpoint("alivelist")
 	if c.Cluster != nil {
 		path = clusterBase + "alivelist"
 	}
 	r, err := c.client.R().
+		SetHeader("X-AriNode-Sources", "1").
 		ForceContentType("application/json").
 		Get(path)
 	if err != nil {
@@ -122,27 +193,32 @@ func (c *Client) GetUserAlive() (map[int]int, error) {
 		// their cold-start behavior only for an explicitly missing API; never
 		// replace a previously published snapshot or hide TLS/auth failures.
 		if (r.StatusCode() == 404 || r.StatusCode() == 405) && (c.AliveMap == nil || c.AliveMap.Alive == nil) {
+			c.AliveStatus = "legacy-missing"
 			return map[int]int{}, nil
 		}
 		return nil, fmt.Errorf("panel request %s failed: HTTP %d", safeEndpoint(path), r.StatusCode())
 	}
-	if err := json.Unmarshal(r.Body(), alive); err != nil {
+	if err := json.Unmarshal(r.Body(), alive); err != nil || !alive.valid() {
 		return nil, fmt.Errorf("panel request %s failed: invalid alive list", safeEndpoint(path))
 	}
-	if c.Cluster != nil && (alive.Alive == nil || alive.IPs == nil) {
-		return nil, fmt.Errorf("cluster alive list is missing required fields")
+	if (c.Cluster != nil || alive.Version == 1) && alive.IPs == nil {
+		return nil, fmt.Errorf("identity snapshot is missing required fields")
 	}
 
-	// Native XBoard returns only a count. The optional plugin endpoint adds
-	// identities so a known client can move to another replica at its limit.
-	if c.Cluster == nil && alive.IPs == nil && len(alive.Alive) > 0 {
-		if rich, err := c.client.R().Get("/api/v1/arinode/devices/alivelist"); err == nil && rich != nil && rich.StatusCode() == 200 {
-			var devices AliveMap
-			if json.Unmarshal(rich.Body(), &devices) == nil && devices.Alive != nil && devices.IPs != nil {
-				alive = &devices
-			}
+	c.AliveStatus = "identities"
+	if len(alive.Alive) == 0 {
+		c.AliveStatus = "empty"
+	} else if alive.IPs == nil {
+		reason := c.enrich(alive)
+		c.AliveStatus = "count-only/" + reason
+		if alive.IPs != nil {
+			c.AliveStatus = "identities"
 		}
 	}
+	if c.Cluster == nil && alive.Version == 1 && alive.IPs != nil {
+		c.DeviceVersion.Store(true)
+	}
+	c.AliveAt = time.Now()
 	c.AliveMap = alive
 	c.AliveIPs = alive.IPs
 	return c.AliveMap.Alive, nil
@@ -179,7 +255,19 @@ func (c *Client) ReportUserTraffic(userTraffic []UserTraffic) error {
 }
 
 func (c *Client) ReportNodeOnlineUsers(data *map[int][]string) error {
-	path := c.endpoint("alive")
+	return c.sendOnline("alive", data)
+}
+
+// Use a separate route so an older panel cannot interpret a versioned
+// envelope as a native UID map. Never replay on the legacy path after error.
+func (c *Client) ReportSources(data map[int][]string, epochs map[int]string) error {
+	if !c.DeviceVersion.Load() {
+		return c.ReportNodeOnlineUsers(&data)
+	}
+	return c.sendOnline("alive-v1", map[string]any{"alive": data, "epochs": epochs, "observed_ms": time.Now().UnixMilli()})
+}
+func (c *Client) sendOnline(action string, data any) error {
+	path := c.endpoint(action)
 	r, err := c.client.R().
 		SetBody(data).
 		ForceContentType("application/json").
